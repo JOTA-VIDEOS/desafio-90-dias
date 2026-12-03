@@ -15,7 +15,7 @@ jobs:
           SB_KEY: sb_publishable_04nBljXEMFqN-Cza2S4-yw_uCgHX8-n
         run: |
           set -e
-          curl -s "$SB_URL/rest/v1/checkins?select=id,link&link=not.is.null&link=neq.&link=like.*instagram.com*" \
+          curl -s "$SB_URL/rest/v1/checkins?select=id,link&link=not.is.null&link=neq.&link=like.*instagram.com*&tipo=neq.story" \
             -H "apikey: $SB_KEY" -H "Authorization: Bearer $SB_KEY" -o /tmp/ck.json
           echo "Total: $(jq length /tmp/ck.json)"
           jq -c '.[]' /tmp/ck.json | while read row; do

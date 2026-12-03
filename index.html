@@ -229,6 +229,11 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .install-banner{background:var(--accent-soft);border:1px solid var(--accent)33;border-radius:var(--radius-sm);padding:12px 14px;display:none;align-items:center;gap:10px;font-size:.8rem}
 .install-banner .msg{flex:1;color:var(--t2)}.install-banner .msg strong{color:var(--t1)}
 @media(max-width:420px){.hero-box .day-num{font-size:3.5rem}.stat-v{font-size:1.1rem}.pod-slot{max-width:100px}.color-sw{width:36px;height:36px}.opt-btn{width:48px;height:48px}}
+.badge-teste{display:inline-block;font-size:.58rem;font-weight:900;letter-spacing:.04em;padding:2px 6px;border-radius:5px;background:var(--warn);color:#000;vertical-align:middle}
+.cal-teste{position:absolute;bottom:1px;left:1px;font-size:.42rem;font-weight:900;background:var(--warn);color:#000;border-radius:3px;padding:0 2px;line-height:1.3}
+.teste-wrap{display:none;align-items:center;gap:8px;margin:0 0 10px;font-size:.8rem;font-weight:600;color:var(--t2);cursor:pointer}
+.teste-wrap input{width:16px;height:16px;accent-color:var(--warn)}
+.story-hint{display:none;font-size:.72rem;color:var(--t3);margin:0 0 10px;line-height:1.4}
 </style>
 </head>
 <body>
@@ -793,6 +798,12 @@ async function sbCarregarCheckins(){
   return data||[];
 }
 
+/* Métricas da conta por dia (visitas ao perfil, seguidores). Se a tabela ainda não existir, volta vazio. */
+async function sbCarregarMetricasDiarias(){
+  if(!sb) return [];
+  try{const{data,error}=await sb.from('metricas_diarias').select('*');if(error||!Array.isArray(data))return[];return data;}catch(e){return[];}
+}
+
 async function sbSalvarParticipante(p){
   if(!sb) return;
   const{error}=await sb.from('participantes').upsert({id:p.id,nome:p.nome,username:p.username||'',cor:p.cor,avatar:p.avatar},{onConflict:'id'});
@@ -826,18 +837,45 @@ async function sbAtualizarMetricas(checkinId,met){
   if(met.comentarios) upd.comentarios=met.comentarios;
   if(met.salvos) upd.salvos=met.salvos;
   if(met.compart) upd.compart=met.compart;
+  if(met.alcance) upd.alcance=met.alcance;
+  if(met.seguidores_ganhos) upd.seguidores_ganhos=met.seguidores_ganhos;
   if(Object.keys(upd).length){
     await sb.from('checkins').update(upd).eq('id',checkinId);
   }
 }
 
-async function sbCheckin(participanteId,link,dia,tipo){
+/* Código do post no link do Instagram (/reel/XXX, /p/XXX, /usuario/reel/XXX) */
+function igCodigo(link){
+  const m=(link||'').match(/instagram\.com\/(?:[^\/?#]+\/)?(reels?|p|tv)\/([A-Za-z0-9_-]+)/i);
+  return m?{kind:m[1].toLowerCase()==='p'?'p':'reel',code:m[2]}:null;
+}
+/* Guarda só https://www.instagram.com/reel/<codigo>/ ou /p/<codigo>/, sem ?fqnt=... */
+function normalizarLink(link){
+  link=(link||'').trim();
+  const c=igCodigo(link);
+  return c?`https://www.instagram.com/${c.kind}/${c.code}/`:link;
+}
+const MSG_DUP='Esse link já foi registrado';
+
+async function sbCheckin(participanteId,link,dia,tipo,teste){
   if(!sb) return{ok:false,msg:'Sem conexão'};
   dia=dia||new Date().toLocaleDateString('sv-SE');
   tipo=tipo||'post';
-  const{data,error}=await sb.from('checkins').insert({participante_id:participanteId,dia,link:link||'',tipo}).select();
-  if(error) return{ok:false,msg:error.message};
-  if(link&&data&&data[0]){
+  teste=tipo==='reels'&&!!teste;
+  link=normalizarLink(link);
+  // bloqueia link repetido do mesmo participante (stories ficam fora da regra)
+  const cod=tipo!=='story'?igCodigo(link):null;
+  if(cod){
+    const{data:ex}=await sb.from('checkins').select('id,link,tipo').eq('participante_id',participanteId).like('link',`%${cod.code}%`);
+    if((ex||[]).some(r=>r.tipo!=='story'&&igCodigo(r.link)?.code===cod.code)) return{ok:false,dup:true,msg:MSG_DUP};
+  }
+  let{data,error}=await sb.from('checkins').insert({participante_id:participanteId,dia,link:link||'',tipo,teste}).select();
+  // banco ainda sem a coluna "teste" (SQL de 03/12 não rodado): grava sem ela
+  if(error&&/teste/.test(error.message||'')&&/column/i.test(error.message||'')){
+    ({data,error}=await sb.from('checkins').insert({participante_id:participanteId,dia,link:link||'',tipo}).select());
+  }
+  if(error){const dup=(error.message||'').includes(MSG_DUP);return{ok:false,dup,msg:dup?MSG_DUP:error.message};}
+  if(tipo!=='story'&&link&&data&&data[0]){
     fetchIgMetrics(link).then(met=>{
       if(met){
         sbAtualizarMetricas(data[0].id,met);
@@ -952,11 +990,12 @@ async function renderDash(){
 
   const sbParts=await sbCarregarParticipantes();
   const sbCheckins=await sbCarregarCheckins();
+  const sbDiarias=await sbCarregarMetricasDiarias();
 
   if(sbParts.length){
     participantes=sbParts.map(p=>{
       const checks=sbCheckins.filter(c=>c.participante_id===p.id);
-      return{nome:p.nome,id:p.id,username:p.username||'',foto:null,seguidores:0,posts:checks.map(c=>({id:c.id,dia:c.dia,tipo:c.tipo||'post',views:c.views||0,curtidas:c.curtidas||0,comentarios:c.comentarios||0,alcance:0,salvos:c.salvos||0,compart:c.compart||0,hora:'',legenda:c.link||'',link:c.link||''})),erro:null,cor:p.cor,avatar:p.avatar||{}};
+      return{nome:p.nome,id:p.id,username:p.username||'',foto:null,seguidores:0,posts:checks.map(c=>({id:c.id,dia:c.dia,tipo:c.tipo||'post',teste:!!c.teste,views:c.views||0,curtidas:c.curtidas||0,comentarios:c.comentarios||0,alcance:c.alcance||0,seguidores_ganhos:c.seguidores_ganhos||0,salvos:c.salvos||0,compart:c.compart||0,hora:'',legenda:c.link||'',link:c.link||''})),erro:null,cor:p.cor,avatar:p.avatar||{}};
     });
     atualizado=new Date().toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
   } else {
@@ -985,11 +1024,11 @@ async function renderDash(){
       ch+=`<div style="font-size:1.3rem;margin-bottom:4px">✅ ${postsHoje.length} post${postsHoje.length>1?'s':''} hoje — dia ${diaAtual}</div>`;
       postsHoje.forEach(p=>{
         const icon=p.tipo==='story'?'📱':p.tipo==='reels'?'🎬':'📸';
-        ch+=`<div style="display:flex;align-items:center;gap:8px;padding:6px 0;font-size:.8rem"><span>${icon} ${p.tipo||'post'}</span>${p.link?`<a href="${p.link}" target="_blank" style="color:var(--accent);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${p.link}</a>`:'<span style="color:var(--t3);flex:1">sem link</span>'}<button onclick="removerPost(${p.id})" style="background:none;border:none;color:var(--miss);cursor:pointer;font-size:.7rem">✕</button></div>`;
+        ch+=`<div style="display:flex;align-items:center;gap:8px;padding:6px 0;font-size:.8rem"><span>${icon} ${p.tipo||'post'}${seloTeste(p)}</span>${p.link?`<a href="${p.link}" target="_blank" style="color:var(--accent);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${p.link}</a>`:`<span style="color:var(--t3);flex:1">${p.tipo==='story'?'sem métricas':'sem link'}</span>`}<button onclick="removerPost(${p.id})" style="background:none;border:none;color:var(--miss);cursor:pointer;font-size:.7rem">✕</button></div>`;
       });
     }
     ch+=`<div style="margin-top:8px"><div style="font-weight:700;font-size:.85rem;margin-bottom:8px">${postsHoje.length?'Adicionar mais um':'Postou?'}</div>`;
-    ch+=`<div class="tipo-sel"><button class="tipo-btn sel" onclick="selTipo(this,'post')">📸 Post</button><button class="tipo-btn" onclick="selTipo(this,'reels')">🎬 Reels</button><button class="tipo-btn" onclick="selTipo(this,'story')">📱 Story</button></div>`;
+    ch+=formTipoHTML('');
     const hojeI=hoje.toISOString().slice(0,10);const ontemI=new Date(hoje.getTime()-864e5).toISOString().slice(0,10);const anteI=new Date(hoje.getTime()-2*864e5).toISOString().slice(0,10);const minI=inicio.toISOString().slice(0,10);
     ch+=`<div class="dia-sel" style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap"><button class="dia-btn sel" data-dia="${hojeI}" onclick="selDia(this)">Hoje</button><button class="dia-btn" data-dia="${ontemI}" onclick="selDia(this)">Ontem</button><button class="dia-btn" data-dia="${anteI}" onclick="selDia(this)">Anteontem</button><input type="date" id="inp-dia-outro" min="${minI}" max="${hojeI}" onchange="selDiaOutro(this)" style="padding:8px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;color:var(--t1);font-family:Inter,sans-serif;font-size:.78rem;outline:none"></div>`;
     ch+=`<div style="display:flex;gap:8px"><input type="text" id="inp-link" placeholder="Link (opcional)" style="flex:1;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:10px;color:var(--t1);font-family:Inter,sans-serif;font-size:.85rem;outline:none"><button class="btn-checkin" style="flex:0 0 auto;width:auto;padding:14px 24px" onclick="fazerCheckin()">🔥 Postei!</button></div></div></div>`;
@@ -1006,12 +1045,14 @@ async function renderDash(){
     const postSet=new Set((p.posts||[]).map(x=>x.dia));const dp=postSet.size;
     let seq=0,mx=0,d=new Date(inicio);
     while(d<=hoje){if(postSet.has(d.toISOString().slice(0,10))){seq++;if(seq>mx)mx=seq;}else seq=0;d=new Date(d.getTime()+864e5);}
-    const tV=(p.posts||[]).reduce((s,x)=>s+(x.views||0),0);
-    const tC=(p.posts||[]).reduce((s,x)=>s+(x.curtidas||0),0);
-    const tCo=(p.posts||[]).reduce((s,x)=>s+(x.comentarios||0),0);
-    const tA=(p.posts||[]).reduce((s,x)=>s+(x.alcance||0),0);
-    const tS=(p.posts||[]).reduce((s,x)=>s+(x.salvos||0),0);
-    const tSh=(p.posts||[]).reduce((s,x)=>s+(x.compart||0),0);
+    // Reels teste contam pro dia/sequência, mas ficam fora dos rankings de métricas
+    const oficiais=(p.posts||[]).filter(x=>!x.teste);
+    const tV=oficiais.reduce((s,x)=>s+(x.views||0),0);
+    const tC=oficiais.reduce((s,x)=>s+(x.curtidas||0),0);
+    const tCo=oficiais.reduce((s,x)=>s+(x.comentarios||0),0);
+    const tA=oficiais.reduce((s,x)=>s+(x.alcance||0),0);
+    const tS=oficiais.reduce((s,x)=>s+(x.salvos||0),0);
+    const tSh=oficiais.reduce((s,x)=>s+(x.compart||0),0);
     const pH=postSet.has(hoje.toISOString().slice(0,10));
     const ch=(COLORS.find(c=>c.id===p.cor)||{hex:'#555'}).hex;
     return{...p,diasPostou:dp,maxSeq:mx,seqAtual:seq,totalViews:tV,totalCurtidas:tC,totalComentarios:tCo,totalAlcance:tA,totalSalvos:tS,totalCompart:tSh,postouHoje:pH,postSet,corHex:ch};
@@ -1039,9 +1080,9 @@ async function renderDash(){
   sbCheckins.forEach(c=>{const k=c.participante_id+'|'+c.dia;if(!checkinsPorDia[k])checkinsPorDia[k]=[];checkinsPorDia[k].push(c);});
   document.getElementById('panel-calendario').innerHTML=ranking.map(p=>{
     let cells='';const off=inicio.getDay();for(let o=0;o<off;o++)cells+='<div class="dia"></div>';
-    for(let n=0;n<totalDias;n++){const dd=new Date(inicio.getTime()+n*864e5);const ds=dd.toISOString().slice(0,10);const f=dd>hoje;const postsNoDia=(checkinsPorDia[p.id+'|'+ds]||[]).length;const cl=f?'futuro':postsNoDia?'postou':'faltou';const isMe=p.id===myId;const click=isMe&&!f?` clickable" onclick="abrirModalDia('${ds}','${p.id}')`:'';cells+=`<div class="dia ${cl}${dd.getTime()===hoje.getTime()?' hoje':''}${click}">${dd.getDate()}${postsNoDia>1?`<span class="checkin-count">${postsNoDia}</span>`:''}</div>`;}
+    for(let n=0;n<totalDias;n++){const dd=new Date(inicio.getTime()+n*864e5);const ds=dd.toISOString().slice(0,10);const f=dd>hoje;const postsNoDia=(checkinsPorDia[p.id+'|'+ds]||[]).length;const cl=f?'futuro':postsNoDia?'postou':'faltou';const isMe=p.id===myId;const click=isMe&&!f?` clickable" onclick="abrirModalDia('${ds}','${p.id}')`:'';cells+=`<div class="dia ${cl}${dd.getTime()===hoje.getTime()?' hoje':''}${click}">${dd.getDate()}${postsNoDia>1?`<span class="checkin-count">${postsNoDia}</span>`:''}${(checkinsPorDia[p.id+'|'+ds]||[]).some(c=>c.teste)?'<span class="cal-teste">TESTE</span>':''}</div>`;}
     return`<div class="cal-card"><div class="cal-head"><span class="cal-dot" style="background:${pc(p)}"></span><span class="cal-name">${p.nome}</span><span class="cal-score">${p.diasPostou}/${diaAtual}</span></div><div class="cal-grid">${sem.map(d=>`<div class="cal-h">${d}</div>`).join('')}${cells}</div></div>`;
-  }).join('')+`<div class="cal-legend"><span><span class="sq" style="background:var(--ok)"></span> Postou</span><span><span class="sq" style="background:var(--miss-soft);border:1px solid var(--miss)44"></span> Faltou</span><span><span class="sq" style="border:2px solid var(--warn)"></span> Hoje</span></div>`;
+  }).join('')+`<div class="cal-legend"><span><span class="sq" style="background:var(--ok)"></span> Postou</span><span><span class="sq" style="background:var(--miss-soft);border:1px solid var(--miss)44"></span> Faltou</span><span><span class="sq" style="border:2px solid var(--warn)"></span> Hoje</span><span><span class="badge-teste">TESTE</span> Reel teste</span></div>`;
 
   // ── STATS ──
   const hojeStr=hoje.toISOString().slice(0,10);
@@ -1085,6 +1126,36 @@ async function renderDash(){
     st+=`<div class="ss"><h3>💬 Engajamento total</h3><div class="card" style="margin-bottom:12px">${ranking.map(p=>{const e=p.totalCurtidas+p.totalComentarios+p.totalSalvos+p.totalCompart;return`<div class="cbar"><div class="cb-n" style="color:${pc(p)}">${p.nome}</div><div class="cb-w"><div class="cb-b" style="width:${(e/maxE*100).toFixed(1)}%;background:${pc(p)}"></div></div><div class="cb-v">${fmt(e)}<span class="cb-u"> interações</span></div></div>`;}).join('')}</div></div>`;
   }
 
+  // Visitas ao perfil (métrica da conta por dia, tabela metricas_diarias)
+  {
+    const s7v=new Date(hoje.getTime()-6*864e5).toISOString().slice(0,10);
+    const linhas=ranking.map(p=>{
+      const md=sbDiarias.filter(m=>m.participante_id===p.id);
+      const sem=md.filter(m=>m.dia>=s7v).reduce((s,m)=>s+(m.visitas_perfil||0),0);
+      const tot=md.reduce((s,m)=>s+(m.visitas_perfil||0),0);
+      const ult=md.slice().sort((a,b)=>b.dia.localeCompare(a.dia))[0];
+      return{p,sem,tot,seg:ult?ult.seguidores_total:null};
+    });
+    const maxVis=Math.max(...linhas.map(l=>l.sem),1);
+    st+=`<div class="ss"><h3>👤 Visitas ao perfil <span style="font-size:.7rem;color:var(--t3);font-weight:500">(últimos 7 dias)</span></h3><div class="card" style="margin-bottom:12px">`;
+    if(sbDiarias.length){
+      st+=linhas.map(l=>`<div class="cbar"><div class="cb-n" style="color:${pc(l.p)}">${l.p.nome}</div><div class="cb-w"><div class="cb-b" style="width:${(l.sem/maxVis*100).toFixed(1)}%;background:${pc(l.p)}"></div></div><div class="cb-v">${fmt(l.sem)}<span class="cb-u"> visitas${l.seg!=null?` · ${fmt(l.seg)} seg.`:''}</span></div></div>`).join('');
+    } else st+=`<div style="text-align:center;padding:10px;color:var(--t3);font-size:.8rem">Ainda sem dados. O robô de métricas grava em metricas_diarias.</div>`;
+    st+=`</div></div>`;
+  }
+
+  // Reels teste (lista separada, fora dos rankings)
+  const testes=ranking.flatMap(p=>(p.posts||[]).filter(x=>x.teste).map(x=>({...x,nome:p.nome,corHex:pc(p)}))).sort((a,b)=>b.dia.localeCompare(a.dia));
+  st+=`<div class="ss"><h3>🧪 Reels teste <span style="font-size:.7rem;color:var(--t3);font-weight:500">(contam pro dia, fora do pódio e do ranking de views)</span></h3>`;
+  if(testes.length){
+    testes.forEach(p=>{const dP=p.dia.split('-');const met=linhaMetricas(p);
+      st+=`<div class="card" style="margin-bottom:6px;padding:10px 14px"><div style="display:flex;align-items:center;gap:8px"><span>🎬</span><span style="font-weight:700;font-size:.82rem;color:${p.corHex}">${p.nome}</span><span class="badge-teste">TESTE</span><span style="font-size:.7rem;color:var(--t3);margin-left:auto">${dP[2]}/${dP[1]}</span></div>`
+        +`<div style="font-size:.75rem;color:var(--t2);margin-top:4px">${met||'sem métricas ainda'}</div>`
+        +(p.link?`<div style="display:flex;align-items:center;gap:6px;margin-top:4px"><a href="${p.link}" target="_blank" style="font-size:.72rem;color:var(--accent);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${p.link}</a><button onclick="refetchMetrics(${p.id},'${p.link.replace(/'/g,"\\'")}')" style="background:var(--accent-soft);border:none;border-radius:6px;padding:4px 8px;font-size:.65rem;color:var(--accent);cursor:pointer;white-space:nowrap" id="btn-ref-${p.id}">🔄 Métricas</button></div>`:'')
+        +`</div>`;});
+  } else st+=`<div style="text-align:center;padding:14px;color:var(--t3);font-size:.8rem">Nenhum Reel teste ainda</div>`;
+  st+=`</div>`;
+
   // Últimos posts
   const allPosts=ranking.flatMap(p=>(p.posts||[]).map(x=>({...x,nome:p.nome,corHex:pc(p)}))).sort((a,b)=>b.dia.localeCompare(a.dia));
   st+=`<div class="ss"><h3>🕐 Últimos posts</h3>`;
@@ -1092,15 +1163,10 @@ async function renderDash(){
     allPosts.slice(0,10).forEach(p=>{
       const icon=p.tipo==='story'?'📱':p.tipo==='reels'?'🎬':'📸';
       const dParts=p.dia.split('-');const dFmt=dParts[2]+'/'+dParts[1];
-      const metLine=[];
-      if(p.views)metLine.push(`${fmt(p.views)} views`);
-      if(p.curtidas)metLine.push(`${fmt(p.curtidas)}❤️`);
-      if(p.comentarios)metLine.push(`${p.comentarios}💬`);
-      if(p.salvos)metLine.push(`${p.salvos}🔖`);
-      if(p.compart)metLine.push(`${p.compart}↗️`);
-      st+=`<div class="card" style="margin-bottom:6px;padding:10px 14px"><div style="display:flex;align-items:center;gap:8px"><span>${icon}</span><span style="font-weight:700;font-size:.82rem;color:${p.corHex}">${p.nome}</span><span style="font-size:.7rem;color:var(--t3);margin-left:auto">${dFmt}</span></div>`;
-      if(metLine.length) st+=`<div style="font-size:.75rem;color:var(--t2);margin-top:4px">${metLine.join(' · ')}</div>`;
-      if(p.link){
+      const met=linhaMetricas(p);
+      st+=`<div class="card" style="margin-bottom:6px;padding:10px 14px"><div style="display:flex;align-items:center;gap:8px"><span>${icon}</span><span style="font-weight:700;font-size:.82rem;color:${p.corHex}">${p.nome}</span>${seloTeste(p)}<span style="font-size:.7rem;color:var(--t3);margin-left:auto">${dFmt}</span></div>`;
+      if(met) st+=`<div style="font-size:.75rem;color:var(--t2);margin-top:4px">${met}</div>`;
+      if(p.link&&p.tipo!=='story'){
         st+=`<div style="display:flex;align-items:center;gap:6px;margin-top:4px"><a href="${p.link}" target="_blank" style="font-size:.72rem;color:var(--accent);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${p.link}</a><button onclick="refetchMetrics(${p.id},'${p.link.replace(/'/g,"\\'")}')" style="background:var(--accent-soft);border:none;border-radius:6px;padding:4px 8px;font-size:.65rem;color:var(--accent);cursor:pointer;white-space:nowrap" id="btn-ref-${p.id}">🔄 Métricas</button></div>`;
       }
       st+=`</div>`;
@@ -1118,7 +1184,7 @@ async function renderDash(){
 
   // ── SEMANA ──
   const s7=new Date(hoje.getTime()-6*864e5);
-  const pW=ranking.flatMap(p=>(p.posts||[]).filter(x=>{const pd=new Date(x.dia+'T12:00:00');return pd>=s7&&pd<=hoje;}).map(x=>({...x,nome:p.nome,corHex:p.corHex,cor:p.cor,avatar:p.avatar})));
+  const pW=ranking.flatMap(p=>(p.posts||[]).filter(x=>{if(x.teste)return false;const pd=new Date(x.dia+'T12:00:00');return pd>=s7&&pd<=hoje;}).map(x=>({...x,nome:p.nome,corHex:p.corHex,cor:p.cor,avatar:p.avatar})));
   const wBP=ranking.map(p=>{const pw=pW.filter(x=>x.nome===p.nome);const v=pw.reduce((s,x)=>s+(x.views||0),0);const c=pw.reduce((s,x)=>s+(x.curtidas||0),0);const best=pw.sort((a,b)=>(b.views||0)-(a.views||0))[0];return{nome:p.nome,corHex:p.corHex,cor:p.cor,avatar:p.avatar,views:v,curtidas:c,posts:pw.length,best};}).sort((a,b)=>b.views-a.views);
   let se='';
   if(wBP.length>=2){const order=wBP.length>=3?[wBP[1],wBP[0],wBP[2]]:[wBP[1],wBP[0]];const cls=['p2','p1','p3'];const med=['🥈','🥇','🥉'];
@@ -1130,7 +1196,7 @@ async function renderDash(){
   if(topW.length){se+=`<div class="ss"><h3>🎬 Top vídeos da semana</h3>${topW.map((v,i)=>`<div class="wk-card"><div class="wk-rank" style="color:${['var(--gold)','var(--silver)','var(--bronze)','var(--t3)','var(--t3)'][i]}">${i+1}º</div><div class="wk-info"><div class="wk-n" style="color:${v.corHex}">${v.nome}</div><div class="wk-c">${v.legenda||''} · ${v.dia.slice(5).replace('-','/')}</div></div><div class="wk-met"><div class="wm-m">${fmt(v.views)}</div><div class="wm-u">views</div><div class="wm-s">${v.curtidas}❤️ ${v.comentarios}💬</div></div></div>`).join('')}</div>`;}
   // achievements
   se+=`<div class="ss"><h3>🏅 Conquistas</h3>`;
-  [{i:'🔥',t:'Primeira semana',d:'7 dias seguidos',c:p=>p.maxSeq>=7},{i:'💪',t:'Duas semanas',d:'14 dias seguidos',c:p=>p.maxSeq>=14},{i:'🏆',t:'Um mês inteiro',d:'30 dias seguidos',c:p=>p.maxSeq>=30},{i:'⚡',t:'Sem faltar',d:'100% de presença',c:p=>p.diasPostou>=diaAtual},{i:'📈',t:'Viral',d:'Um vídeo 10K+ views',c:p=>(p.posts||[]).some(x=>(x.views||0)>=10000)},{i:'💬',t:'Engajador',d:'Um vídeo 50+ comentários',c:p=>(p.posts||[]).some(x=>(x.comentarios||0)>=50)},{i:'🎯',t:'Metade',d:'Dia 45 postando',c:p=>diaAtual>=45&&p.diasPostou>=45},{i:'👑',t:'Lenda',d:'90 dias sem faltar 1',c:p=>diaAtual>=90&&p.diasPostou>=90}].forEach(a=>{
+  [{i:'🔥',t:'Primeira semana',d:'7 dias seguidos',c:p=>p.maxSeq>=7},{i:'💪',t:'Duas semanas',d:'14 dias seguidos',c:p=>p.maxSeq>=14},{i:'🏆',t:'Um mês inteiro',d:'30 dias seguidos',c:p=>p.maxSeq>=30},{i:'⚡',t:'Sem faltar',d:'100% de presença',c:p=>p.diasPostou>=diaAtual},{i:'📈',t:'Viral',d:'Um vídeo 10K+ views',c:p=>(p.posts||[]).some(x=>!x.teste&&(x.views||0)>=10000)},{i:'💬',t:'Engajador',d:'Um vídeo 50+ comentários',c:p=>(p.posts||[]).some(x=>!x.teste&&(x.comentarios||0)>=50)},{i:'🎯',t:'Metade',d:'Dia 45 postando',c:p=>diaAtual>=45&&p.diasPostou>=45},{i:'👑',t:'Lenda',d:'90 dias sem faltar 1',c:p=>diaAtual>=90&&p.diasPostou>=90}].forEach(a=>{
     const q=ranking.filter(a.c);const on=q.length>0;
     se+=`<div class="ach${on?' on':''}"><div class="ach-i">${on?a.i:'🔒'}</div><div><div class="ach-t">${a.t}</div><div class="ach-d">${a.d}${on?' — '+q.map(p=>`<span style="color:${p.corHex}">${p.nome}</span>`).join(', '):''}</div></div></div>`;
   });
@@ -1176,7 +1242,7 @@ async function renderDash(){
   // meu calendário
   pf+=`<div class="ss"><h3>📅 Minha agenda</h3><div class="cal-card" style="border-color:${pc(me)}30">`;
   let meCells='';const off2=inicio.getDay();for(let o=0;o<off2;o++)meCells+='<div class="dia"></div>';
-  for(let n=0;n<totalDias;n++){const dd=new Date(inicio.getTime()+n*864e5);const ds=dd.toISOString().slice(0,10);const f=dd>hoje;const postsMe=(checkinsPorDia[me.id+'|'+ds]||[]).length;const cl=f?'futuro':postsMe?'postou':'faltou';const click2=!f?` clickable" onclick="abrirModalDia('${ds}','${me.id}')`:'';meCells+=`<div class="dia ${cl}${dd.getTime()===hoje.getTime()?' hoje':''}${click2}">${dd.getDate()}${postsMe>1?`<span class="checkin-count">${postsMe}</span>`:''}</div>`;}
+  for(let n=0;n<totalDias;n++){const dd=new Date(inicio.getTime()+n*864e5);const ds=dd.toISOString().slice(0,10);const f=dd>hoje;const postsMe=(checkinsPorDia[me.id+'|'+ds]||[]).length;const cl=f?'futuro':postsMe?'postou':'faltou';const click2=!f?` clickable" onclick="abrirModalDia('${ds}','${me.id}')`:'';meCells+=`<div class="dia ${cl}${dd.getTime()===hoje.getTime()?' hoje':''}${click2}">${dd.getDate()}${postsMe>1?`<span class="checkin-count">${postsMe}</span>`:''}${(checkinsPorDia[me.id+'|'+ds]||[]).some(c=>c.teste)?'<span class="cal-teste">TESTE</span>':''}</div>`;}
   pf+=`<div class="cal-grid">${sem.map(d=>`<div class="cal-h">${d}</div>`).join('')}${meCells}</div></div></div>`;
 
   // meus vídeos
@@ -1186,7 +1252,7 @@ async function renderDash(){
     const dd=new Date(v.dia+'T12:00:00');
     pf+=`<div class="pf-video">
       <div class="pf-day"><div class="pf-dd">${dd.getDate()}</div><div class="pf-mm">${meses[dd.getMonth()]}</div></div>
-      <div class="pf-det"><div class="pf-cap">${v.legenda||'Sem legenda'}</div><div class="pf-m">${fmt(v.views)} views · ${v.curtidas}❤️ · ${v.comentarios}💬 · ${v.salvos||0} salvos</div></div>
+      <div class="pf-det"><div class="pf-cap">${v.legenda||'Sem legenda'}${seloTeste(v)}</div><div class="pf-m">${linhaMetricas(v)||'sem métricas ainda'}</div></div>
       <div class="pf-status" style="background:var(--ok-soft);color:var(--ok)">${v.hora}</div>
     </div>`;
   });
@@ -1199,7 +1265,9 @@ async function renderDash(){
 
 let _tipoSel='post';
 let _diaSel=null;
-function selTipo(el,tipo){_tipoSel=tipo;document.querySelectorAll('.tipo-btn').forEach(b=>b.classList.remove('sel'));el.classList.add('sel');}
+function selTipo(el,tipo){_tipoSel=tipo;const box=el.closest('.modal-box')||document.getElementById('checkin-wrap')||document;box.querySelectorAll('.tipo-btn').forEach(b=>b.classList.remove('sel'));el.classList.add('sel');
+  box.querySelectorAll('.teste-wrap').forEach(w=>{w.style.display=tipo==='reels'?'flex':'none';if(tipo!=='reels'){const i=w.querySelector('input');if(i)i.checked=false;}});
+  box.querySelectorAll('.story-hint').forEach(w=>w.style.display=tipo==='story'?'block':'none');}
 function selDia(el){_diaSel=el.dataset.dia;document.querySelectorAll('.dia-btn').forEach(b=>b.classList.remove('sel'));el.classList.add('sel');const inp=document.getElementById('inp-dia-outro');if(inp)inp.value='';}
 function selDiaOutro(inp){if(!inp.value)return;_diaSel=inp.value;document.querySelectorAll('.dia-btn').forEach(b=>b.classList.remove('sel'));}
 
@@ -1209,9 +1277,10 @@ async function fazerCheckin(dia){
   const diaFinal=dia||_diaSel||null;
   const btn=document.querySelector('.btn-checkin');
   if(btn){btn.disabled=true;btn.textContent='Salvando...';}
-  const res=await sbCheckin(myP.id,link,diaFinal,_tipoSel);
+  const teste=!!document.getElementById('inp-teste')?.checked;
+  const res=await sbCheckin(myP.id,link,diaFinal,_tipoSel,teste);
   if(res.ok){_tipoSel='post';_diaSel=null;renderDash();}
-  else{alert('Erro: '+res.msg);if(btn){btn.disabled=false;btn.textContent='🔥 Postei!';}}
+  else{alert(res.dup?'⚠️ '+res.msg:'Erro: '+res.msg);if(btn){btn.disabled=false;btn.textContent='🔥 Postei!';}}
 }
 
 async function removerPost(checkinId){
@@ -1236,7 +1305,7 @@ async function refetchMetrics(checkinId,link){
 async function atualizarTodasMetricas(){
   const btn=document.getElementById('btn-refresh-all');
   if(!sb) return;
-  const{data:checkins}=await sb.from('checkins').select('id,link').not('link','is',null).neq('link','');
+  const{data:checkins}=await sb.from('checkins').select('id,link').not('link','is',null).neq('link','').neq('tipo','story');
   if(!checkins||!checkins.length) return;
   let ok=0,total=checkins.length;
   for(const c of checkins){
@@ -1263,14 +1332,15 @@ async function abrirModalDia(dia,participanteId){
     h+=`<div style="margin-bottom:14px">`;
     posts.forEach(p=>{
       const icon=p.tipo==='story'?'📱':p.tipo==='reels'?'🎬':'📸';
-      h+=`<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);font-size:.82rem"><span>${icon} ${p.tipo||'post'}</span>${p.link?`<a href="${p.link}" target="_blank" style="color:var(--accent);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${p.link}</a>`:'<span style="color:var(--t3);flex:1">sem link</span>'}<button onclick="removerPost(${p.id});this.closest('.modal-overlay').remove()" style="background:none;border:none;color:var(--miss);cursor:pointer;font-size:.75rem">✕</button></div>`;
+      h+=`<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);font-size:.82rem"><span>${icon} ${p.tipo||'post'}${seloTeste(p)}</span>${p.link?`<a href="${p.link}" target="_blank" style="color:var(--accent);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${p.link}</a>`:`<span style="color:var(--t3);flex:1">${p.tipo==='story'?'sem métricas':'sem link'}</span>`}<button onclick="removerPost(${p.id});this.closest('.modal-overlay').remove()" style="background:none;border:none;color:var(--miss);cursor:pointer;font-size:.75rem">✕</button></div>`;
     });
     h+=`</div>`;
   } else {
     h+=`<div style="color:var(--t3);font-size:.82rem;margin-bottom:14px">Nenhum post neste dia</div>`;
   }
   h+=`<div style="font-weight:700;font-size:.85rem;margin-bottom:8px">Adicionar check-in</div>`;
-  h+=`<div class="tipo-sel"><button class="tipo-btn sel" onclick="selTipo(this,'post')">📸 Post</button><button class="tipo-btn" onclick="selTipo(this,'reels')">🎬 Reels</button><button class="tipo-btn" onclick="selTipo(this,'story')">📱 Story</button></div>`;
+  _tipoSel='post';
+  h+=formTipoHTML('-modal');
   h+=`<div style="display:flex;gap:8px"><input type="text" id="inp-link-modal" placeholder="Link (opcional)" style="flex:1;padding:12px;background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--t1);font-family:Inter,sans-serif;font-size:.85rem;outline:none"><button class="btn-checkin" style="flex:0 0 auto;width:auto;padding:14px 20px" onclick="fazerCheckinModal('${dia}')">Salvar</button></div>`;
   h+=`</div></div>`;
   document.body.insertAdjacentHTML('beforeend',h);
@@ -1279,11 +1349,30 @@ async function abrirModalDia(dia,participanteId){
 async function fazerCheckinModal(dia){
   const myP=ls('perfil');if(!myP)return;
   const link=document.getElementById('inp-link-modal')?.value||'';
-  const res=await sbCheckin(myP.id,link,dia,_tipoSel);
+  const teste=!!document.getElementById('inp-teste-modal')?.checked;
+  const res=await sbCheckin(myP.id,link,dia,_tipoSel,teste);
   if(res.ok){_tipoSel='post';document.querySelector('.modal-overlay')?.remove();renderDash();}
-  else alert('Erro: '+res.msg);
+  else alert(res.dup?'⚠️ '+res.msg:'Erro: '+res.msg);
 }
 
+function seloTeste(p){return p&&p.teste?' <span class="badge-teste">TESTE</span>':'';}
+function linhaMetricas(p){
+  if(p.tipo==='story') return'Story: conta pro dia, sem métricas';
+  const m=[];
+  if(p.views)m.push(`${fmt(p.views)} views`);
+  if(p.alcance)m.push(`${fmt(p.alcance)} alcance`);
+  if(p.curtidas)m.push(`${fmt(p.curtidas)}❤️`);
+  if(p.comentarios)m.push(`${p.comentarios}💬`);
+  if(p.salvos)m.push(`${p.salvos}🔖`);
+  if(p.compart)m.push(`${p.compart}↗️`);
+  if(p.seguidores_ganhos)m.push(`+${fmt(p.seguidores_ganhos)} seguidores`);
+  return m.join(' · ');
+}
+function formTipoHTML(suf){
+  return`<div class="tipo-sel"><button class="tipo-btn sel" onclick="selTipo(this,'post')">📸 Post</button><button class="tipo-btn" onclick="selTipo(this,'reels')">🎬 Reels</button><button class="tipo-btn" onclick="selTipo(this,'story')">📱 Story</button></div>`
+   +`<label class="teste-wrap" id="teste-wrap${suf}"><input type="checkbox" id="inp-teste${suf}"> 🧪 É um Reel teste?</label>`
+   +`<div class="story-hint" id="story-hint${suf}">📱 Story conta para o dia postado, mas fica sem métricas (o Instagram não mostra números de story publicamente).</div>`;
+}
 function fmt(n){if(n==null)return'—';if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'K';return ''+n;}
 </script>
 </body>
